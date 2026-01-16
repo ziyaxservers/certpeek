@@ -49,40 +49,33 @@ def parse_time(value: str) -> dt.datetime:
     return dt.datetime.strptime(value, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
 
 
-def flatten(seq) -> list[str]:
-    return [v for pair in seq for (_, v) in (pair if isinstance(pair[0], tuple) else [pair])]
+def parse_target(spec: str, default_port: int) -> tuple[str, int]:
+    """Split a 'host', 'host:port' or '[ipv6]:port' spec into (host, port)."""
+    spec = spec.strip()
+    if spec.startswith("["):  # [ipv6] or [ipv6]:port
+        host, _, rest = spec[1:].partition("]")
+        if rest.startswith(":") and rest[1:]:
+            return host, int(rest[1:])
+        return host, default_port
+    if spec.count(":") == 1:  # host:port (a bare IPv6 has several colons)
+        name, _, port = spec.rpartition(":")
+        return name, int(port)
+    return spec, default_port
 
 
-def analyse(host: str, port: int, timeout: float, warn_days: int, insecure: bool) -> dict:
-    result = {"host": host, "port": port, "ok": False}
-    try:
-        try:
-            cert = get_cert(host, port, timeout)
-        except ssl.SSLCertVerificationError as e:
-            if not insecure:
-                result["error"] = f"verification failed: {e.verify_message or e}"
-                result["expiring"] = True
-                return result
-            cert = get_cert_insecure(host, port, timeout)
-            result["warnings"] = [f"certificate did not verify: {e.verify_message or e}"]
-    except (socket.gaierror, socket.timeout, ConnectionError, OSError, ssl.SSLError) as e:
-        result["error"] = f"{type(e).__name__}: {e}"
-        result["expiring"] = True
-        return result
-
-    warnings = result.get("warnings", [])
-    # Python only returns a parsed cert dict on a verified handshake; with -k on an
-    # untrusted cert the dict is empty, so we can report the handshake but not the fields.
+def evaluate_cert(cert: dict, host: str, warn_days: int,
+                  warnings: list[str] | None = None) -> dict:
+    """Turn a getpeercert() dict into reported fields + warnings. Pure, no network."""
+    warnings = list(warnings or [])
     if not cert.get("subject") and not cert.get("notAfter"):
-        result.update({
-            "subject_cn": "", "issuer_cn": "", "sans": [],
+        return {
+            "ok": False, "subject_cn": "", "issuer_cn": "", "sans": [],
             "not_before": None, "not_after": None, "days_left": None,
             "tls_version": cert.get("_tls_version"),
             "cipher": cert.get("_cipher", [None])[0] if cert.get("_cipher") else None,
             "warnings": warnings + ["certificate fields unavailable without verification"],
             "expiring": True,
-        })
-        return result
+        }
 
     subject = {k: v for t in cert.get("subject", []) for (k, v) in t}
     issuer = {k: v for t in cert.get("issuer", []) for (k, v) in t}
@@ -102,8 +95,9 @@ def analyse(host: str, port: int, timeout: float, warn_days: int, insecure: bool
     if sans and not any(_host_matches(host, s) for s in sans):
         warnings.append(f"hostname {host} not in SANs")
 
-    result.update({
-        "ok": not any("EXPIRED" in w or "not yet" in w for w in warnings),
+    ok = not any("EXPIRED" in w or "not yet" in w for w in warnings)
+    return {
+        "ok": ok,
         "subject_cn": subject.get("commonName", ""),
         "issuer_cn": issuer.get("commonName", ""),
         "sans": sans,
@@ -113,8 +107,30 @@ def analyse(host: str, port: int, timeout: float, warn_days: int, insecure: bool
         "tls_version": cert.get("_tls_version"),
         "cipher": cert.get("_cipher", [None])[0] if cert.get("_cipher") else None,
         "warnings": warnings,
-        "expiring": bool(days_left is not None and days_left <= warn_days) or not result.get("ok", True),
-    })
+        "expiring": bool(days_left is not None and days_left <= warn_days) or not ok,
+    }
+
+
+def analyse(host: str, port: int, timeout: float, warn_days: int, insecure: bool) -> dict:
+    result = {"host": host, "port": port, "ok": False}
+    try:
+        try:
+            cert = get_cert(host, port, timeout)
+        except ssl.SSLCertVerificationError as e:
+            if not insecure:
+                result["error"] = f"verification failed: {e.verify_message or e}"
+                result["expiring"] = True
+                return result
+            cert = get_cert_insecure(host, port, timeout)
+            result["warnings"] = [f"certificate did not verify: {e.verify_message or e}"]
+    except (socket.gaierror, socket.timeout, ConnectionError, OSError, ssl.SSLError) as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+        result["expiring"] = True
+        return result
+
+    # Python only returns a parsed cert dict on a verified handshake; with -k on an
+    # untrusted cert the dict is empty, so we can report the handshake but not the fields.
+    result.update(evaluate_cert(cert, host, warn_days, result.get("warnings", [])))
     return result
 
 
@@ -135,13 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-j", "--json", action="store_true")
     args = ap.parse_args(argv)
 
-    targets = []
-    for h in args.hosts:
-        if ":" in h and not h.startswith("["):
-            name, _, port = h.rpartition(":")
-            targets.append((name, int(port)))
-        else:
-            targets.append((h, args.port))
+    targets = [parse_target(h, args.port) for h in args.hosts]
 
     with cf.ThreadPoolExecutor(args.workers) as ex:
         results = list(ex.map(lambda t: analyse(t[0], t[1], args.timeout, args.warn_days, args.insecure), targets))
